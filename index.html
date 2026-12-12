@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Local IQ Solver (iPhone 11 Safe)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { background: #111; color: #fff; display: flex; flex-direction: column; height: 100dvh; }
+    
+    #camera-container { position: relative; flex: 1; background: #000; overflow: hidden; }
+    video { width: 100%; height: 100%; object-fit: cover; }
+    
+    /* Guide box to help frame the question cleanly */
+    #guide-box {
+      position: absolute; top: 50%; left: 50%;
+      width: 85%; height: 35%;
+      transform: translate(-50%, -50%);
+      border: 2px dashed rgba(0, 255, 136, 0.8);
+      border-radius: 12px;
+      pointer-events: none;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+    }
+
+    #controls {
+      padding: 16px; background: #1c1c1e;
+      display: flex; flex-direction: column; gap: 12px;
+      border-top: 1px solid #333;
+    }
+
+    #status { font-size: 13px; color: #aaa; text-align: center; }
+    
+    button {
+      background: #0a84ff; color: white; border: none;
+      padding: 14px; border-radius: 12px; font-size: 16px; font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { background: #3a3a3c; color: #888; }
+
+    #output {
+      background: #2c2c2e; padding: 12px; border-radius: 10px;
+      font-size: 14px; line-height: 1.4; max-height: 160px; overflow-y: auto;
+      display: none;
+    }
+    .label { font-size: 11px; text-transform: uppercase; color: #00ff88; font-weight: 700; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+
+  <div id="camera-container">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="guide-box"></div>
+  </div>
+
+  <div id="controls">
+    <div id="status">Initializing camera & models...</div>
+    <div id="output">
+      <div class="label">Detected Text</div>
+      <div id="ocr-text" style="margin-bottom: 8px; color: #ccc;"></div>
+      <div class="label">AI Answer</div>
+      <div id="ai-answer" style="font-weight: 600;"></div>
+    </div>
+    <button id="solve-btn" disabled>Loading AI (~350MB)...</button>
+  </div>
+
+  <!-- Hidden canvas for downscaling & cropping frames (prevents iPhone 11 RAM crashes) -->
+  <canvas id="canvas" style="display: none;"></canvas>
+
+  <!-- Tesseract.js v5 for lightweight on-device OCR -->
+  <script src="https://jsdelivr.net"></script>
+
+  <!-- Transformers.js v3 for lightweight local LLM -->
+  <script type="module">
+    import { pipeline, env } from 'https://jsdelivr.net';
+
+    // Allow remote model fetching from Hugging Face & cache in browser storage
+    env.allowLocalModels = false;
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const solveBtn = document.getElementById('solve-btn');
+    const outputEl = document.getElementById('output');
+    const ocrTextEl = document.getElementById('ocr-text');
+    const aiAnswerEl = document.getElementById('ai-answer');
+
+    let generator = null;
+    let ocrWorker = null;
+
+    // 1. Start Rear Camera
+    async function initCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } },
+          audio: false
+        });
+        video.srcObject = stream;
+      } catch (err) {
+        statusEl.textContent = 'Camera error: Ensure you are using HTTPS.';
+        console.error(err);
+      }
+    }
+
+    // 2. Load Lightweight OCR + Qwen2.5-0.5B (4-bit quantized for iPhone 11 RAM safety)
+    async function initModels() {
+      try {
+        statusEl.textContent = 'Loading OCR engine...';
+        ocrWorker = await Tesseract.createWorker('eng');
+
+        statusEl.textContent = 'Downloading Qwen2.5-0.5B (cached after 1st run)...';
+        generator = await pipeline('text-generation', 'onnx-community/Qwen2.5-0.5B-Instruct', {
+          dtype: 'q4', // Crucial for keeping memory under iOS Safari's ~1.2GB tab limit
+          progress_callback: (info) => {
+            if (info.status === 'progress') {
+              statusEl.textContent = `Loading AI: ${Math.round(info.progress)}%`;
+            }
+          }
+        });
+
+        statusEl.textContent = 'Ready! Frame an IQ question inside the box.';
+        solveBtn.textContent = 'Capture & Solve';
+        solveBtn.disabled = false;
+      } catch (err) {
+        statusEl.textContent = 'Model load failed. Check console/memory.';
+        console.error(err);
+      }
+    }
+
+    // 3. Capture Cropped Frame, Read Text, and Solve
+    async function captureAndSolve() {
+      solveBtn.disabled = true;
+      outputEl.style.display = 'block';
+      ocrTextEl.textContent = 'Reading image...';
+      aiAnswerEl.textContent = 'Waiting for OCR...';
+
+      // Crop to the center guide box & downscale to keep memory low
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const cropW = vw * 0.85;
+      const cropH = vh * 0.35;
+      const cropX = (vw - cropW) / 2;
+      const cropY = (vh - cropH) / 2;
+
+      const targetWidth = 640;
+      const targetHeight = Math.round((cropH / cropW) * targetWidth);
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+
+      ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, targetWidth, targetHeight);
+
+      // Step A: Run OCR
+      statusEl.textContent = 'Extracting text...';
+      const { data: { text } } = await ocrWorker.recognize(canvas);
+      const cleanedText = text.replace(/\s+/g, ' ').trim();
+
+      if (!cleanedText || cleanedText.length < 4) {
+        ocrTextEl.textContent = '(No readable text detected)';
+        aiAnswerEl.textContent = 'Try holding the phone steadier or closer to the question.';
+        statusEl.textContent = 'Ready';
+        solveBtn.disabled = false;
+        return;
+      }
+
+      ocrTextEl.textContent = cleanedText;
+      aiAnswerEl.textContent = 'Thinking...';
+      statusEl.textContent = 'Solving question locally...';
+
+      // Step B: Prompt local LLM
+      const messages = [
+        {
+          role: 'system',
+          content: 'You are an IQ test solver. First decide if the text is an IQ/logic/math question. If not, say "Not an IQ question." If it is, give the direct answer and a 1-sentence explanation.'
+        },
+        {
+          role: 'user',
+          content: `Text from camera: "${cleanedText}"`
+        }
+      ];
+
+      const result = await generator(messages, {
+        max_new_tokens: 90,
+        temperature: 0.1,
+        do_sample: false
+      });
+
+      const reply = result[0].generated_text.at(-1).content;
+      aiAnswerEl.textContent = reply;
+      statusEl.textContent = 'Done!';
+      solveBtn.disabled = false;
+    }
+
+    solveBtn.addEventListener('click', captureAndSolve);
+
+    // Boot up
+    await initCamera();
+    await initModels();
+  </script>
+</body>
+</html>
