@@ -11,7 +11,6 @@
     #camera-container { position: relative; flex: 1; background: #000; overflow: hidden; }
     video { width: 100%; height: 100%; object-fit: cover; }
     
-    /* Guide box to help frame the question cleanly */
     #guide-box {
       position: absolute; top: 50%; left: 50%;
       width: 85%; height: 35%;
@@ -28,7 +27,7 @@
       border-top: 1px solid #333;
     }
 
-    #status { font-size: 13px; color: #aaa; text-align: center; }
+    #status { font-size: 13px; color: #aaa; text-align: center; word-break: break-word; }
     
     button {
       background: #0a84ff; color: white; border: none;
@@ -53,33 +52,33 @@
   </div>
 
   <div id="controls">
-    <div id="status">Initializing camera & models...</div>
+    <div id="status">Starting app...</div>
     <div id="output">
       <div class="label">Detected Text</div>
       <div id="ocr-text" style="margin-bottom: 8px; color: #ccc;"></div>
       <div class="label">AI Answer</div>
       <div id="ai-answer" style="font-weight: 600;"></div>
     </div>
+    <button id="camera-btn" style="display: none; background: #30d158;">Enable Camera</button>
     <button id="solve-btn" disabled>Loading AI (~350MB)...</button>
   </div>
 
-  <!-- Hidden canvas for downscaling & cropping frames (prevents iPhone 11 RAM crashes) -->
   <canvas id="canvas" style="display: none;"></canvas>
 
-  <!-- Tesseract.js v5 for lightweight on-device OCR -->
+  <!-- Fixed Full CDN Path for Tesseract.js v5 -->
   <script src="https://jsdelivr.net"></script>
 
-  <!-- Transformers.js v3 for lightweight local LLM -->
   <script type="module">
+    // Fixed Full CDN Path for Transformers.js v3
     import { pipeline, env } from 'https://jsdelivr.net';
 
-    // Allow remote model fetching from Hugging Face & cache in browser storage
     env.allowLocalModels = false;
 
     const video = document.getElementById('video');
     const canvas = document.getElementById('canvas');
     const ctx = canvas.getContext('2d');
     const statusEl = document.getElementById('status');
+    const cameraBtn = document.getElementById('camera-btn');
     const solveBtn = document.getElementById('solve-btn');
     const outputEl = document.getElementById('output');
     const ocrTextEl = document.getElementById('ocr-text');
@@ -88,21 +87,32 @@
     let generator = null;
     let ocrWorker = null;
 
-    // 1. Start Rear Camera
+    // 1. Start Rear Camera with explicit iOS Safari handling
     async function initCamera() {
+      statusEl.textContent = 'Requesting camera permission...';
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        statusEl.textContent = 'Error: Camera API blocked. Make sure the URL starts with https://';
+        return false;
+      }
+
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } },
+          video: { facingMode: { ideal: 'environment' } },
           audio: false
         });
         video.srcObject = stream;
+        await video.play();
+        cameraBtn.style.display = 'none';
+        return true;
       } catch (err) {
-        statusEl.textContent = 'Camera error: Ensure you are using HTTPS.';
-        console.error(err);
+        statusEl.textContent = `Camera error (${err.name}): ${err.message}`;
+        cameraBtn.style.display = 'block';
+        return false;
       }
     }
 
-    // 2. Load Lightweight OCR + Qwen2.5-0.5B (4-bit quantized for iPhone 11 RAM safety)
+    // 2. Load OCR + Qwen2.5-0.5B
     async function initModels() {
       try {
         statusEl.textContent = 'Loading OCR engine...';
@@ -110,9 +120,9 @@
 
         statusEl.textContent = 'Downloading Qwen2.5-0.5B (cached after 1st run)...';
         generator = await pipeline('text-generation', 'onnx-community/Qwen2.5-0.5B-Instruct', {
-          dtype: 'q4', // Crucial for keeping memory under iOS Safari's ~1.2GB tab limit
+          dtype: 'q4',
           progress_callback: (info) => {
-            if (info.status === 'progress') {
+            if (info.status === 'progress' && info.progress) {
               statusEl.textContent = `Loading AI: ${Math.round(info.progress)}%`;
             }
           }
@@ -122,19 +132,22 @@
         solveBtn.textContent = 'Capture & Solve';
         solveBtn.disabled = false;
       } catch (err) {
-        statusEl.textContent = 'Model load failed. Check console/memory.';
-        console.error(err);
+        statusEl.textContent = `Model error: ${err.message}`;
       }
     }
 
     // 3. Capture Cropped Frame, Read Text, and Solve
     async function captureAndSolve() {
+      if (!video.videoWidth) {
+        statusEl.textContent = 'Camera not ready yet.';
+        return;
+      }
+
       solveBtn.disabled = true;
       outputEl.style.display = 'block';
       ocrTextEl.textContent = 'Reading image...';
       aiAnswerEl.textContent = 'Waiting for OCR...';
 
-      // Crop to the center guide box & downscale to keep memory low
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       const cropW = vw * 0.85;
@@ -149,14 +162,13 @@
 
       ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, targetWidth, targetHeight);
 
-      // Step A: Run OCR
       statusEl.textContent = 'Extracting text...';
       const { data: { text } } = await ocrWorker.recognize(canvas);
       const cleanedText = text.replace(/\s+/g, ' ').trim();
 
       if (!cleanedText || cleanedText.length < 4) {
         ocrTextEl.textContent = '(No readable text detected)';
-        aiAnswerEl.textContent = 'Try holding the phone steadier or closer to the question.';
+        aiAnswerEl.textContent = 'Hold the phone steadier or closer to the question.';
         statusEl.textContent = 'Ready';
         solveBtn.disabled = false;
         return;
@@ -166,7 +178,6 @@
       aiAnswerEl.textContent = 'Thinking...';
       statusEl.textContent = 'Solving question locally...';
 
-      // Step B: Prompt local LLM
       const messages = [
         {
           role: 'system',
@@ -190,6 +201,7 @@
       solveBtn.disabled = false;
     }
 
+    cameraBtn.addEventListener('click', initCamera);
     solveBtn.addEventListener('click', captureAndSolve);
 
     // Boot up
