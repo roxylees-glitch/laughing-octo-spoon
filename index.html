@@ -2,15 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Local IQ Solver (iPhone 11 Safe)</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
     body { background: #111; color: #fff; display: flex; flex-direction: column; height: 100dvh; }
-    
-    #camera-container { position: relative; flex: 1; background: #000; overflow: hidden; }
+
+    #camera-container { position: relative; flex: 1; min-height: 120px; background: #000; overflow: hidden; }
     video { width: 100%; height: 100%; object-fit: cover; }
-    
+
     #guide-box {
       position: absolute; top: 50%; left: 50%;
       width: 85%; height: 35%;
@@ -25,23 +25,32 @@
       padding: 16px; background: #1c1c1e;
       display: flex; flex-direction: column; gap: 12px;
       border-top: 1px solid #333;
+      max-height: 60dvh; overflow-y: auto;
     }
 
     #status { font-size: 13px; color: #aaa; text-align: center; word-break: break-word; }
-    
+
     button {
       background: #0a84ff; color: white; border: none;
       padding: 14px; border-radius: 12px; font-size: 16px; font-weight: 600;
       cursor: pointer;
     }
+    button.secondary { background: #3a3a3c; padding: 10px; font-size: 14px; }
     button:disabled { background: #3a3a3c; color: #888; }
 
     #output {
       background: #2c2c2e; padding: 12px; border-radius: 10px;
-      font-size: 14px; line-height: 1.4; max-height: 160px; overflow-y: auto;
-      display: none;
+      font-size: 14px; line-height: 1.4;
+      display: none; flex-direction: column; gap: 8px;
     }
-    .label { font-size: 11px; text-transform: uppercase; color: #00ff88; font-weight: 700; margin-bottom: 4px; }
+    #ocr-text {
+      width: 100%; min-height: 64px; resize: vertical;
+      background: #1c1c1e; color: #ddd; border: 1px solid #444; border-radius: 8px;
+      padding: 8px; font-size: 16px; /* 16px stops iOS zooming on focus */
+    }
+    .label { font-size: 11px; text-transform: uppercase; color: #00ff88; font-weight: 700; }
+    #ai-answer { font-weight: 600; white-space: pre-wrap; }
+    #ai-note { font-size: 12px; color: #aaa; }
   </style>
 </head>
 <body>
@@ -54,49 +63,51 @@
   <div id="controls">
     <div id="status">Starting app...</div>
     <div id="output">
-      <div class="label">Detected Text</div>
-      <div id="ocr-text" style="margin-bottom: 8px; color: #ccc;"></div>
-      <div class="label">AI Answer</div>
-      <div id="ai-answer" style="font-weight: 600;"></div>
+      <div class="label">Detected text (tap to correct)</div>
+      <textarea id="ocr-text" spellcheck="false"></textarea>
+      <button id="resolve-btn" class="secondary">Solve this text</button>
+      <div class="label">Answer</div>
+      <div id="ai-answer"></div>
+      <div id="ai-note"></div>
     </div>
     <button id="camera-btn" style="display: none; background: #30d158;">Enable Camera</button>
-    <button id="solve-btn" disabled>Loading AI (~350MB)...</button>
+    <button id="solve-btn" disabled>Loading OCR...</button>
   </div>
 
   <canvas id="canvas" style="display: none;"></canvas>
 
-  <!-- Fixed Full CDN Path for Tesseract.js v5 -->
-  <script src="https://jsdelivr.net"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 
   <script type="module">
-    // Fixed Full CDN Path for Transformers.js v3
-    import { pipeline, env } from 'https://jsdelivr.net';
+    const $ = (id) => document.getElementById(id);
+    const statusEl = $('status');
+    const video = $('video');
+    const canvas = $('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const cameraBtn = $('camera-btn');
+    const solveBtn = $('solve-btn');
+    const resolveBtn = $('resolve-btn');
+    const outputEl = $('output');
+    const ocrTextEl = $('ocr-text');
+    const aiAnswerEl = $('ai-answer');
+    const aiNoteEl = $('ai-note');
 
-    env.allowLocalModels = false;
-
-    const video = document.getElementById('video');
-    const canvas = document.getElementById('canvas');
-    const ctx = canvas.getContext('2d');
-    const statusEl = document.getElementById('status');
-    const cameraBtn = document.getElementById('camera-btn');
-    const solveBtn = document.getElementById('solve-btn');
-    const outputEl = document.getElementById('output');
-    const ocrTextEl = document.getElementById('ocr-text');
-    const aiAnswerEl = document.getElementById('ai-answer');
-
-    let generator = null;
+    let generator = null;      // set once the LLM has loaded
     let ocrWorker = null;
+    let busy = false;
 
-    // 1. Start Rear Camera with explicit iOS Safari handling
+    /* ---------- Camera ---------- */
     async function initCamera() {
       statusEl.textContent = 'Requesting camera permission...';
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        statusEl.textContent = 'Error: Camera API blocked. Make sure the URL starts with https://';
+        statusEl.textContent = 'Camera blocked: open this page over https:// (not http:// or file://).';
+        cameraBtn.style.display = 'block';
         return false;
       }
 
       try {
+        if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: 'environment' } },
           audio: false
@@ -112,101 +123,273 @@
       }
     }
 
-    // 2. Load OCR + Qwen2.5-0.5B
-    async function initModels() {
-      try {
-        statusEl.textContent = 'Loading OCR engine...';
-        ocrWorker = await Tesseract.createWorker('eng');
+    // iOS suspends the stream when the tab is backgrounded, so restart it on return
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      const track = video.srcObject && video.srcObject.getVideoTracks()[0];
+      if (!track || track.readyState === 'ended' || video.paused) initCamera();
+    });
 
-        statusEl.textContent = 'Downloading Qwen2.5-0.5B (cached after 1st run)...';
+    /* ---------- Models ---------- */
+    async function initOcr() {
+      statusEl.textContent = 'Loading OCR engine...';
+      if (typeof Tesseract === 'undefined') {
+        throw new Error('Tesseract.js failed to load from CDN.');
+      }
+      ocrWorker = await Tesseract.createWorker('eng');
+      await ocrWorker.setParameters({ tessedit_pageseg_mode: '6' }); // single uniform block of text
+      solveBtn.textContent = 'Capture & Solve';
+      solveBtn.disabled = false;
+      statusEl.textContent = 'Ready. Number sequences work now; the AI model is still loading.';
+    }
+
+    // Loaded in the background so the rule-based solver is usable straight away
+    async function initLlm() {
+      try {
+        const { pipeline, env } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/dist/transformers.min.js');
+        env.allowLocalModels = false;
         generator = await pipeline('text-generation', 'onnx-community/Qwen2.5-0.5B-Instruct', {
           dtype: 'q4',
           progress_callback: (info) => {
-            if (info.status === 'progress' && info.progress) {
-              statusEl.textContent = `Loading AI: ${Math.round(info.progress)}%`;
+            if (!busy && info.status === 'progress' && info.progress) {
+              statusEl.textContent = `Downloading AI fallback: ${Math.round(info.progress)}%`;
             }
           }
         });
-
-        statusEl.textContent = 'Ready! Frame an IQ question inside the box.';
-        solveBtn.textContent = 'Capture & Solve';
-        solveBtn.disabled = false;
+        if (!busy) statusEl.textContent = 'Ready. Frame an IQ question inside the box.';
       } catch (err) {
-        statusEl.textContent = `Model error: ${err.message}`;
+        generator = null;
+        if (!busy) statusEl.textContent = `AI fallback unavailable (${err.message}). Number sequences still work.`;
       }
     }
 
-    // 3. Capture Cropped Frame, Read Text, and Solve
+    /* ---------- Image capture and preprocessing ---------- */
+    function captureGuideBox() {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const rect = video.getBoundingClientRect();
+
+      // object-fit: cover shows only a centred part of the raw frame; work out that part first
+      const scale = Math.max(rect.width / vw, rect.height / vh);
+      const visW = rect.width / scale, visH = rect.height / scale;
+      const offX = (vw - visW) / 2, offY = (vh - visH) / 2;
+
+      // the guide box is 85% x 35% of the visible area, centred
+      const cropW = visW * 0.85, cropH = visH * 0.35;
+      const cropX = offX + (visW - cropW) / 2;
+      const cropY = offY + (visH - cropH) / 2;
+
+      // keep native resolution, capped so OCR memory stays reasonable on iPhone
+      const maxW = 1200;
+      const k = Math.min(1, maxW / cropW);
+      canvas.width = Math.round(cropW * k);
+      canvas.height = Math.round(cropH * k);
+      ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, canvas.width, canvas.height);
+
+      // greyscale + contrast stretch (1st to 99th percentile)
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = img.data;
+      const hist = new Uint32Array(256);
+      for (let i = 0; i < d.length; i += 4) {
+        const g = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0;
+        d[i] = d[i + 1] = d[i + 2] = g;
+        hist[g]++;
+      }
+      const total = d.length / 4;
+      let lo = 0, hi = 255, acc = 0;
+      for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= total * 0.01) { lo = v; break; } }
+      acc = 0;
+      for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= total * 0.01) { hi = v; break; } }
+      const range = Math.max(1, hi - lo);
+      for (let i = 0; i < d.length; i += 4) {
+        const v = Math.max(0, Math.min(255, ((d[i] - lo) * 255) / range));
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    /* ---------- Rule-based number sequence solver ---------- */
+    const EPS = 1e-9;
+    const same = (arr) => arr.every((x) => Math.abs(x - arr[0]) < EPS);
+    const diffs = (a) => a.slice(1).map((x, i) => x - a[i]);
+    const fmt = (n) => String(Math.round(n * 1e6) / 1e6);
+
+    function solveSequence(a) {
+      const n = a.length;
+      if (n < 4) return null;
+      const last = a[n - 1];
+
+      // constant finite differences (order 1 to 3): arithmetic, squares, cubes and similar
+      let d = a;
+      const names = ['arithmetic (constant difference)', 'constant second difference', 'constant third difference'];
+      for (let order = 0; order < 3; order++) {
+        d = diffs(d);
+        if (d.length >= 2 && same(d)) {
+          let next = d[0];
+          let tail = [];
+          // rebuild upward: add the constant to each level's last value
+          const levels = [a];
+          for (let o = 0; o <= order; o++) levels.push(diffs(levels[levels.length - 1]));
+          let carry = levels[levels.length - 1][0];
+          for (let o = order; o >= 0; o--) carry = levels[o][levels[o].length - 1] + carry;
+          return { answer: fmt(carry), rule: names[order] };
+        }
+      }
+
+      // geometric
+      if (a.slice(0, -1).every((x) => Math.abs(x) > EPS)) {
+        const r = a.slice(1).map((x, i) => x / a[i]);
+        if (same(r)) return { answer: fmt(last * r[0]), rule: `geometric (multiply by ${fmt(r[0])})` };
+      }
+
+      // differences form a geometric sequence
+      const df = diffs(a);
+      if (df.length >= 3 && df.slice(0, -1).every((x) => Math.abs(x) > EPS)) {
+        const r = df.slice(1).map((x, i) => x / df[i]);
+        if (same(r)) return { answer: fmt(last + df[df.length - 1] * r[0]), rule: 'differences grow geometrically' };
+      }
+
+      // Fibonacci-like: each term is the sum of the previous two
+      if (n >= 5 && a.slice(2).every((x, i) => Math.abs(x - (a[i] + a[i + 1])) < EPS)) {
+        return { answer: fmt(a[n - 1] + a[n - 2]), rule: 'each term is the sum of the previous two' };
+      }
+
+      // multiply by an increasing factor (x1, x2, x3 ...) or add an increasing step handled above
+      if (n >= 5 && a.slice(0, -1).every((x) => Math.abs(x) > EPS)) {
+        const r = a.slice(1).map((x, i) => x / a[i]);
+        if (same(diffs(r))) {
+          const nextR = r[r.length - 1] + (r[1] - r[0]);
+          return { answer: fmt(last * nextR), rule: 'multiplier increases by a constant each step' };
+        }
+      }
+
+      // two interleaved sequences
+      if (n >= 6) {
+        const evens = a.filter((_, i) => i % 2 === 0);
+        const odds = a.filter((_, i) => i % 2 === 1);
+        const sub = (s) => {
+          if (s.length < 3) return null;
+          const dd = diffs(s);
+          if (same(dd)) return s[s.length - 1] + dd[0];
+          if (s.slice(0, -1).every((x) => Math.abs(x) > EPS)) {
+            const r = s.slice(1).map((x, i) => x / s[i]);
+            if (same(r)) return s[s.length - 1] * r[0];
+          }
+          return null;
+        };
+        const nextIsEvenSlot = n % 2 === 0;
+        const v = sub(nextIsEvenSlot ? evens : odds);
+        if (v !== null && sub(nextIsEvenSlot ? odds : evens) !== null) {
+          return { answer: fmt(v), rule: 'two interleaved sequences' };
+        }
+      }
+      return null;
+    }
+
+    function trySequenceSolver(text) {
+      // treat "x - y" as a separator, but keep real negative numbers
+      const all = (text.match(/-?\d+(?:\.\d+)?/g) || []).map(Number);
+      const candidates = [all, all.slice(1), all.slice(0, -1)];
+      for (const c of candidates) {
+        const r = solveSequence(c);
+        if (r) return r;
+      }
+      return null;
+    }
+
+    /* ---------- Solve (rules first, AI fallback) ---------- */
+    async function solveText(text) {
+      aiNoteEl.textContent = '';
+      const rule = trySequenceSolver(text);
+      if (rule) {
+        aiAnswerEl.textContent = rule.answer;
+        aiNoteEl.textContent = `Rule found: ${rule.rule}.`;
+        return;
+      }
+
+      if (!generator) {
+        aiAnswerEl.textContent = 'No simple number pattern found.';
+        aiNoteEl.textContent = 'The AI fallback has not loaded. Try again in a moment, or check the text above.';
+        return;
+      }
+
+      aiAnswerEl.textContent = 'Thinking...';
+      statusEl.textContent = 'No simple pattern found, asking the local AI...';
+      const messages = [
+        { role: 'system', content: 'You solve logic and maths puzzles. Give the answer first, then one short sentence of reasoning.' },
+        { role: 'user', content: text }
+      ];
+      const result = await generator(messages, { max_new_tokens: 90, do_sample: false });
+      aiAnswerEl.textContent = result[0].generated_text.at(-1).content;
+      aiNoteEl.textContent = 'From a very small AI model, so check this answer.';
+    }
+
+    async function runGuarded(fn) {
+      if (busy) return;
+      busy = true;
+      solveBtn.disabled = true;
+      resolveBtn.disabled = true;
+      try {
+        await fn();
+        statusEl.textContent = 'Done. Frame another question or edit the text.';
+      } catch (err) {
+        console.error(err);
+        aiAnswerEl.textContent = 'Something went wrong.';
+        aiNoteEl.textContent = String(err && err.message ? err.message : err);
+        statusEl.textContent = 'Error. You can try again.';
+      } finally {
+        busy = false;
+        solveBtn.disabled = !ocrWorker;
+        resolveBtn.disabled = false;
+      }
+    }
+
     async function captureAndSolve() {
       if (!video.videoWidth) {
         statusEl.textContent = 'Camera not ready yet.';
         return;
       }
+      await runGuarded(async () => {
+        outputEl.style.display = 'flex';
+        ocrTextEl.value = '';
+        aiAnswerEl.textContent = 'Waiting for OCR...';
+        aiNoteEl.textContent = '';
 
-      solveBtn.disabled = true;
-      outputEl.style.display = 'block';
-      ocrTextEl.textContent = 'Reading image...';
-      aiAnswerEl.textContent = 'Waiting for OCR...';
+        captureGuideBox();
+        statusEl.textContent = 'Extracting text...';
+        const { data: { text } } = await ocrWorker.recognize(canvas);
+        const cleaned = text.replace(/\s+/g, ' ').trim();
+        ocrTextEl.value = cleaned;
 
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      const cropW = vw * 0.85;
-      const cropH = vh * 0.35;
-      const cropX = (vw - cropW) / 2;
-      const cropY = (vh - cropH) / 2;
-
-      const targetWidth = 640;
-      const targetHeight = Math.round((cropH / cropW) * targetWidth);
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-
-      ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, targetWidth, targetHeight);
-
-      statusEl.textContent = 'Extracting text...';
-      const { data: { text } } = await ocrWorker.recognize(canvas);
-      const cleanedText = text.replace(/\s+/g, ' ').trim();
-
-      if (!cleanedText || cleanedText.length < 4) {
-        ocrTextEl.textContent = '(No readable text detected)';
-        aiAnswerEl.textContent = 'Hold the phone steadier or closer to the question.';
-        statusEl.textContent = 'Ready';
-        solveBtn.disabled = false;
-        return;
-      }
-
-      ocrTextEl.textContent = cleanedText;
-      aiAnswerEl.textContent = 'Thinking...';
-      statusEl.textContent = 'Solving question locally...';
-
-      const messages = [
-        {
-          role: 'system',
-          content: 'You are an IQ test solver. First decide if the text is an IQ/logic/math question. If not, say "Not an IQ question." If it is, give the direct answer and a 1-sentence explanation.'
-        },
-        {
-          role: 'user',
-          content: `Text from camera: "${cleanedText}"`
+        if (cleaned.length < 4) {
+          aiAnswerEl.textContent = 'No readable text detected.';
+          aiNoteEl.textContent = 'Hold the phone steadier or closer to the question.';
+          return;
         }
-      ];
-
-      const result = await generator(messages, {
-        max_new_tokens: 90,
-        temperature: 0.1,
-        do_sample: false
+        await solveText(cleaned);
       });
+    }
 
-      const reply = result[0].generated_text.at(-1).content;
-      aiAnswerEl.textContent = reply;
-      statusEl.textContent = 'Done!';
-      solveBtn.disabled = false;
+    async function resolveEdited() {
+      const text = ocrTextEl.value.replace(/\s+/g, ' ').trim();
+      if (text.length < 4) return;
+      await runGuarded(() => solveText(text));
     }
 
     cameraBtn.addEventListener('click', initCamera);
     solveBtn.addEventListener('click', captureAndSolve);
+    resolveBtn.addEventListener('click', resolveEdited);
 
-    // Boot up
-    await initCamera();
-    await initModels();
+    /* ---------- Boot: camera, then OCR, then the LLM in the background ---------- */
+    (async () => {
+      await initCamera();
+      try {
+        await initOcr();
+      } catch (err) {
+        statusEl.textContent = `OCR load error: ${err.message}`;
+        return;
+      }
+      initLlm();
+    })();
   </script>
 </body>
 </html>
